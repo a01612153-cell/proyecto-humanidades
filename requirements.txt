@@ -1,7 +1,7 @@
-google-genai
-gspread
-python-dotenv
-httpx
-fastapi
-uvicorn
-tzdata
+google-genai==2.21.0
+gspread==6.2.1
+python-dotenv==1.2.3
+httpx==0.28.1
+fastapi==0.165.0
+uvicorn==0.54.0
+tzdata==2026.3
