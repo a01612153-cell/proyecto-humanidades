@@ -3,6 +3,7 @@ Servidor web del chatbot. Reutiliza las funciones de Humanidades.py (Pasos 1 a 4
 y entrega la interfaz que está en la carpeta web/.
 
 Para abrirlo:  python servidor.py   (y entrar a http://127.0.0.1:8510)
+En Render se publica con render.yaml (ver README.md).
 """
 
 import json
@@ -13,13 +14,15 @@ import random
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 BASE = Path(__file__).resolve().parent
 os.chdir(BASE)  # para que siempre encuentre .env y credenciales.json
 
-from fastapi import FastAPI, HTTPException  # noqa: E402
+from fastapi import FastAPI, HTTPException, Request  # noqa: E402
 from fastapi.responses import FileResponse, Response, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from pydantic import BaseModel, Field  # noqa: E402
@@ -33,8 +36,23 @@ RELEER_CADA = 12 * 60 * 60   # segundos: el Sheet y Drive se vuelven a leer cada
 MAX_CONVERSACIONES = 200     # al pasar el límite se olvida la menos usada
 MAX_IMAGENES = 100           # imágenes guardadas en memoria
 
+# Límites para la versión pública (se pueden cambiar con variables de entorno)
+LIMITE_POR_PERSONA = int(os.getenv("LIMITE_POR_PERSONA", "20"))  # preguntas por persona al día
+LIMITE_DIARIO = int(os.getenv("LIMITE_DIARIO", "300"))           # preguntas de todos al día
+CONVERSACIONES_POR_HORA = 30   # partes nuevos por persona en una hora
+PREGUNTAS_POR_PARTE = 40       # para que el historial no crezca sin fin
+PAUSA_ACTUALIZAR = 5 * 60      # segundos entre dos "Actualizar expedientes"
+ZONA = ZoneInfo("America/Mexico_City")
+
+# Render define RENDER=true y el dominio público de la app
+EN_RENDER = os.getenv("RENDER") == "true"
+HOSTS = ["127.0.0.1", "localhost", "testserver"]
+HOSTS += [x.strip() for x in os.getenv("HOSTS_PERMITIDOS", "").split(",") if x.strip()]
+if os.getenv("RENDER_EXTERNAL_HOSTNAME"):
+    HOSTS.append(os.getenv("RENDER_EXTERNAL_HOSTNAME"))
+
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=HOSTS)
 
 
 @app.middleware("http")
@@ -45,6 +63,82 @@ async def cabeceras_seguras(peticion, siguiente):
     if not peticion.url.path.endswith(".woff2"):
         respuesta.headers.setdefault("Cache-Control", "no-cache")
     return respuesta
+
+
+# ------------------------------------------------------------
+# Límites de uso
+# ------------------------------------------------------------
+def ip_de(peticion):
+    """IP del visitante. En Render la conexión llega desde su proxy, que agrega
+    la IP real al final de X-Forwarded-For; en local esa cabecera se ignora
+    porque cualquiera podría inventarla."""
+    if EN_RENDER or os.getenv("DETRAS_DE_PROXY") == "1":
+        reenviada = peticion.headers.get("x-forwarded-for", "")
+        if reenviada.strip():
+            return reenviada.split(",")[-1].strip()
+    return peticion.client.host if peticion.client else "desconocida"
+
+
+def hoy():
+    return datetime.now(ZONA).date()
+
+
+class Cupos:
+    """Cuenta las preguntas del día, por persona y en total. Vive en memoria:
+    si la app se reinicia, la cuenta empieza de nuevo."""
+
+    def __init__(self):
+        self.candado = threading.Lock()
+        self.dia = None
+        self.por_persona = {}
+        self.total = 0
+
+    def _al_dia(self):
+        if self.dia != hoy():
+            self.dia, self.por_persona, self.total = hoy(), {}, 0
+
+    def restantes(self, ip):
+        with self.candado:
+            self._al_dia()
+            return max(0, min(LIMITE_POR_PERSONA - self.por_persona.get(ip, 0),
+                              LIMITE_DIARIO - self.total))
+
+    def tomar(self, ip):
+        """Aparta una pregunta y regresa cuántas le quedan, o lanza el error 429."""
+        with self.candado:
+            self._al_dia()
+            if self.por_persona.get(ip, 0) >= LIMITE_POR_PERSONA:
+                raise HTTPException(429, "Ya hizo todas sus preguntas de hoy. Vuelva mañana, civil.")
+            if self.total >= LIMITE_DIARIO:
+                raise HTTPException(429, "El archivo cerró por hoy: se alcanzó el límite de preguntas. Vuelva mañana, civil.")
+            self.por_persona[ip] = self.por_persona.get(ip, 0) + 1
+            self.total += 1
+            return min(LIMITE_POR_PERSONA - self.por_persona[ip], LIMITE_DIARIO - self.total)
+
+    def devolver(self, ip, dia):
+        """Regresa la pregunta si Gemini falló (solo si sigue siendo el mismo día)."""
+        with self.candado:
+            if self.dia == dia and self.por_persona.get(ip, 0) > 0:
+                self.por_persona[ip] -= 1
+                self.total -= 1
+
+
+cupos = Cupos()
+_partes_por_ip = {}  # ip -> horas en que abrió partes nuevos
+_candado_partes = threading.Lock()
+
+
+def registrar_parte(ip):
+    ahora = time.monotonic()
+    with _candado_partes:
+        for clave in [c for c, v in _partes_por_ip.items() if not v or ahora - v[-1] > 3600]:
+            del _partes_por_ip[clave]  # olvida a quien no ha vuelto en una hora
+        horas = _partes_por_ip.setdefault(ip, deque())
+        while horas and ahora - horas[0] > 3600:
+            horas.popleft()
+        if len(horas) >= CONVERSACIONES_POR_HORA:
+            raise HTTPException(429, "Abrió demasiados partes en poco tiempo. Intente en un rato.")
+        horas.append(ahora)
 
 
 # ------------------------------------------------------------
@@ -147,8 +241,20 @@ def parte():
     return datos_del_parte(obtener_archivo())
 
 
+_ultima_actualizacion = None
+_candado_actualizar = threading.Lock()
+
+
 @app.post("/api/actualizar")
 def actualizar():
+    global _ultima_actualizacion
+    with _candado_actualizar:
+        ahora = time.monotonic()
+        if _ultima_actualizacion is not None and ahora - _ultima_actualizacion < PAUSA_ACTUALIZAR:
+            minutos = -(-(PAUSA_ACTUALIZAR - (ahora - _ultima_actualizacion)) // 60)
+            raise HTTPException(429, f"Los expedientes se actualizaron hace poco. "
+                                     f"Intente en {int(minutos)} min.")
+        _ultima_actualizacion = ahora
     return datos_del_parte(obtener_archivo(releer=True))
 
 
@@ -184,6 +290,7 @@ class Conversacion:
     def __init__(self, archivo):
         self.archivo = archivo      # conserva los datos con los que empezó
         self.historial = []         # lo que Gemini recuerda
+        self.preguntas = 0
         self.ocupada = threading.Lock()
 
 
@@ -192,14 +299,17 @@ _candado_conversaciones = threading.Lock()
 
 
 @app.post("/api/conversacion")
-def nueva_conversacion():
-    conversacion = Conversacion(obtener_archivo())
+def nueva_conversacion(peticion: Request):
+    ip = ip_de(peticion)
+    archivo = obtener_archivo()
+    registrar_parte(ip)
+    conversacion = Conversacion(archivo)
     clave = uuid.uuid4().hex
     with _candado_conversaciones:
         _conversaciones[clave] = conversacion
         while len(_conversaciones) > MAX_CONVERSACIONES:
             _conversaciones.popitem(last=False)
-    return {"id": clave, "folio": f"68-{random.randint(1000, 9999)}"}
+    return {"id": clave, "folio": f"68-{random.randint(1000, 9999)}", "restantes": cupos.restantes(ip)}
 
 
 class Mensaje(BaseModel):
@@ -216,8 +326,9 @@ def visible(crudo):
     return h.texto_visible(h.separar_anexos(crudo)[0]).rstrip("[").rstrip()
 
 
-def generar(conversacion, texto, cola, cancelar):
-    """Corre en un hilo: pone los eventos en la cola y termina con None."""
+def generar(conversacion, texto, cola, cancelar, ip=None, restantes=None, dia=None):
+    """Corre en un hilo: pone los eventos en la cola y termina con None.
+    Si Gemini falla, la pregunta se devuelve al cupo de la persona."""
     archivo = conversacion.archivo
 
     def avisar(aviso):
@@ -247,23 +358,31 @@ def generar(conversacion, texto, cola, cancelar):
         numeros = [archivo.numero_por_nombre.get(h.normalizar(nombre)) for nombre in nombres]
         anexos = [archivo.ficha_publica(n) for n in dict.fromkeys(numeros) if n is not None]
         cola.put({"tipo": "anexos", "fichas": anexos})
-        cola.put({"tipo": "fin", "texto": limpio})
+        cola.put({"tipo": "fin", "texto": limpio, "restantes": restantes})
     except Cancelado:
         pass
     except RuntimeError as e:  # responder() agotó los reintentos
-        cola.put({"tipo": "error", "texto": str(e)})
+        devolver(conversacion, ip, dia)
+        cola.put({"tipo": "error", "texto": str(e), "restantes": cupos.restantes(ip)})
     except Exception as e:
         registro.exception("Error al contactar a Gemini")
+        devolver(conversacion, ip, dia)
         codigo = getattr(e, "code", None)
-        cola.put({"tipo": "error",
+        cola.put({"tipo": "error", "restantes": cupos.restantes(ip),
                   "texto": "No se pudo contactar a Gemini" + (f" (código {codigo})." if codigo else ".")})
     finally:
         conversacion.ocupada.release()
         cola.put(None)
 
 
+def devolver(conversacion, ip, dia):
+    conversacion.preguntas -= 1
+    cupos.devolver(ip, dia)
+
+
 @app.post("/api/mensaje")
-def mensaje(datos: Mensaje):
+def mensaje(datos: Mensaje, peticion: Request):
+    ip = ip_de(peticion)
     texto = datos.texto.strip()
     if not texto:
         raise HTTPException(422, "Escribe una pregunta.")
@@ -275,10 +394,20 @@ def mensaje(datos: Mensaje):
         raise HTTPException(404, "Este parte ya no existe. Abre uno nuevo.")
     if not conversacion.ocupada.acquire(blocking=False):
         raise HTTPException(409, "La unidad todavía está declarando.")
+    try:
+        if conversacion.preguntas >= PREGUNTAS_POR_PARTE:
+            raise HTTPException(409, "Este parte ya es muy largo. Archívelo y abra uno nuevo.")
+        dia = hoy()
+        restantes = cupos.tomar(ip)
+    except HTTPException:
+        conversacion.ocupada.release()
+        raise
+    conversacion.preguntas += 1
 
     cola = queue.Queue()
     cancelar = threading.Event()
-    threading.Thread(target=generar, args=(conversacion, texto, cola, cancelar), daemon=True).start()
+    threading.Thread(target=generar, args=(conversacion, texto, cola, cancelar, ip, restantes, dia),
+                     daemon=True).start()
 
     def eventos():
         try:
@@ -293,7 +422,7 @@ def mensaje(datos: Mensaje):
 # ------------------------------------------------------------
 # Página
 # ------------------------------------------------------------
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def pagina():
     return FileResponse(BASE / "web" / "index.html")
 
@@ -304,4 +433,6 @@ app.mount("/web", StaticFiles(directory=BASE / "web"), name="web")
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("PORT", "8510")))
+    # En Render escucha en todas las interfaces; en tu computadora, solo en ella
+    host = os.getenv("HOST", "0.0.0.0" if EN_RENDER else "127.0.0.1")
+    uvicorn.run(app, host=host, port=int(os.getenv("PORT", "8510")))
