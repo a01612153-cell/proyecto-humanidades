@@ -1,0 +1,24 @@
+# Configuración para publicar la app en Render (ver README.md, "Publicar en Render").
+# Las claves NO van aquí: Render las pide al crear el servicio (sync: false).
+services:
+  - type: web
+    name: habla-la-bala
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python servidor.py
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: RUTA_CREDENCIALES
+        value: /etc/secrets/credenciales.json  # se sube como Secret File
+      - key: LIMITE_POR_PERSONA
+        value: "20"
+      - key: LIMITE_DIARIO
+        value: "300"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: NOMBRE_HOJA
+        sync: false
+      - key: CARPETA_ESCANEOS
+        sync: false

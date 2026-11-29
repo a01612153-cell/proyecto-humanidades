@@ -5,6 +5,7 @@ const $ = (id) => document.getElementById(id);
 let datos = { nombre: "", fichas: [], lugares: [] };
 let conversacion = null;
 let ocupado = false;
+let restantes = null;      // preguntas que le quedan hoy a esta persona
 let control = null;        // permite cancelar la respuesta en curso
 let siguienteAnexo = 1;
 let generacion = 0;        // cambia con cada parte nuevo
@@ -27,7 +28,9 @@ async function pedir(ruta, opciones = {}) {
   }
   if (!respuesta.ok) {
     const cuerpo = await respuesta.json().catch(() => ({}));
-    throw new Error(typeof cuerpo.detail === "string" ? cuerpo.detail : `Error ${respuesta.status}.`);
+    const error = new Error(typeof cuerpo.detail === "string" ? cuerpo.detail : `Error ${respuesta.status}.`);
+    error.status = respuesta.status;
+    throw error;
   }
   return respuesta;
 }
@@ -201,9 +204,21 @@ function mostrarAnexos(nodo, fichas) {
 const cercaDelFinal = () =>
   innerHeight + scrollY > document.documentElement.scrollHeight - 420;
 
+function ponerCupo(valor) {
+  if (typeof valor !== "number") return;
+  restantes = valor;
+  const agotado = valor <= 0;
+  $("cupo").textContent = agotado
+    ? "Ya no le quedan preguntas por hoy. Puede seguir consultando los expedientes y el mapa."
+    : `Le ${valor === 1 ? "queda 1 pregunta" : `quedan ${valor} preguntas`} hoy.`;
+  $("cupo").classList.toggle("agotado", agotado);
+  $("pregunta").disabled = agotado;
+  $("enviar").disabled = ocupado || agotado;
+}
+
 function ponerOcupado(valor) {
   ocupado = valor;
-  $("enviar").disabled = valor;
+  $("enviar").disabled = valor || restantes === 0;
   $("mensajes").setAttribute("aria-busy", valor);
 }
 
@@ -268,11 +283,12 @@ async function preguntar(texto) {
         else if (evento.tipo === "reiniciar") maquina.reiniciar();
         else if (evento.tipo === "aviso") { nota.hidden = false; nota.textContent = `Nota del archivo: ${evento.texto}`; }
         else if (evento.tipo === "anexos") anexos = evento.fichas;
-        else if (evento.tipo === "error") throw new Error(evento.texto);
+        else if (evento.tipo === "error") { ponerCupo(evento.restantes); throw new Error(evento.texto); }
         else if (evento.tipo === "fin") {
           await maquina.vaciar();
           if (mia !== generacion) return;
           completa = true;
+          ponerCupo(evento.restantes);
           cuerpo.textContent = evento.texto || "Sin declaración.";
           const seguir = cercaDelFinal();
           mostrarAnexos(nodo, anexos);
@@ -287,7 +303,8 @@ async function preguntar(texto) {
     maquina.reiniciar();
     nodo.append(crear("p", "error", e.message));
     $("estado").textContent = e.message;
-    if (!$("pregunta").value) $("pregunta").value = texto; // para reintentar sin volver a escribir
+    if (e.status === 429) ponerCupo(0);  // se acabaron las preguntas del día
+    else if (!$("pregunta").value) $("pregunta").value = texto; // para reintentar sin volver a escribir
   } finally {
     maquina.parar();
     if (mia === generacion) {
@@ -309,6 +326,7 @@ async function abrirParte(ruta) {
   conversacion = sesion.id;
   siguienteAnexo = 1;
   ponerOcupado(false);
+  ponerCupo(sesion.restantes);
   $("mensajes").replaceChildren();
   $("vacio").hidden = false;
   $("folio").textContent = sesion.folio;
@@ -370,7 +388,7 @@ caja.onkeydown = (e) => {
 $("forma").onsubmit = (e) => {
   e.preventDefault();
   const texto = caja.value.trim();
-  if (!texto || ocupado || !conversacion) return;
+  if (!texto || ocupado || !conversacion || restantes === 0) return;
   caja.value = "";
   ajustar();
   preguntar(texto);

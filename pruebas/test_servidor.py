@@ -15,6 +15,9 @@ class Pruebas(unittest.TestCase):
     def setUp(self):
         s._archivo = None
         s._conversaciones.clear()
+        s.cupos = s.Cupos()
+        s._partes_por_ip.clear()
+        s._ultima_actualizacion = None
         reemplazos = {
             "validar_configuracion": lambda: None,
             "cargar_personajes": lambda _: [{"nombre": "La bala", "epoca": "SECRETO"}],
@@ -135,6 +138,90 @@ class Pruebas(unittest.TestCase):
         self.assertEqual(list(s.h.responder(cliente, "p", [], "x", avisar=avisos.append)), ["hola"])
         self.assertEqual(len(usados), 2)
         self.assertIn("sin respuesta", avisos[0])
+
+    # ---------- Límites de la versión pública ----------
+    def enviar(self, clave, ip=None):
+        cabeceras = {"X-Forwarded-For": f"9.9.9.9, {ip}"} if ip else {}
+        def bien(*a, avisar):
+            yield "ok"
+        with patch.object(s.h, "responder", bien):
+            return self.c.post("/api/mensaje", headers=cabeceras, json={"conversacion": clave, "texto": "hola"})
+
+    def nuevo(self, ip=None):
+        cabeceras = {"X-Forwarded-For": ip} if ip else {}
+        return self.c.post("/api/conversacion", headers=cabeceras).json()
+
+    def test_limite_por_persona_y_cupo_visible(self):
+        with patch.object(s, "LIMITE_POR_PERSONA", 3), patch.object(s, "EN_RENDER", True):
+            parte = self.nuevo("1.1.1.1")
+            self.assertEqual(parte["restantes"], 3)
+            restantes = [json.loads(self.enviar(parte["id"], "1.1.1.1").text.splitlines()[-1])["restantes"]
+                         for _ in range(3)]
+            self.assertEqual(restantes, [2, 1, 0])
+            r = self.enviar(parte["id"], "1.1.1.1")
+            self.assertEqual(r.status_code, 429)
+            self.assertIn("mañana", r.json()["detail"])
+            self.assertFalse(s._conversaciones[parte["id"]].ocupada.locked())
+            # Otra persona sí puede; la IP inventada al inicio de la cabecera no cuenta
+            self.assertEqual(self.enviar(parte["id"], "2.2.2.2").status_code, 200)
+
+    def test_limite_diario_total(self):
+        with patch.object(s, "LIMITE_DIARIO", 2), patch.object(s, "EN_RENDER", True):
+            clave = self.nuevo()["id"]
+            self.assertEqual(self.enviar(clave, "1.1.1.1").status_code, 200)
+            self.assertEqual(self.enviar(clave, "2.2.2.2").status_code, 200)
+            r = self.enviar(clave, "3.3.3.3")
+            self.assertEqual(r.status_code, 429)
+            self.assertIn("cerró por hoy", r.json()["detail"])
+
+    def test_cabecera_ignorada_en_local(self):
+        with patch.object(s, "LIMITE_POR_PERSONA", 1):
+            clave = self.nuevo()["id"]
+            self.assertEqual(self.enviar(clave, "1.1.1.1").status_code, 200)
+            self.assertEqual(self.enviar(clave, "2.2.2.2").status_code, 429)
+
+    def test_error_de_gemini_devuelve_el_cupo(self):
+        def falla(*a, avisar):
+            raise ValueError("x")
+            yield
+        with patch.object(s, "LIMITE_POR_PERSONA", 1):
+            clave, ev = self.preguntar(falla)
+            self.assertEqual(ev[-1]["restantes"], 1)
+            self.assertEqual(s._conversaciones[clave].preguntas, 0)
+            self.assertEqual(self.enviar(clave).status_code, 200)
+
+    def test_cambio_de_dia_reinicia(self):
+        from datetime import date
+        with patch.object(s, "LIMITE_POR_PERSONA", 1), patch.object(s, "hoy", lambda: date(2026, 1, 1)):
+            clave = self.nuevo()["id"]
+            self.assertEqual(self.enviar(clave).status_code, 200)
+            self.assertEqual(self.enviar(clave).status_code, 429)
+        with patch.object(s, "LIMITE_POR_PERSONA", 1), patch.object(s, "hoy", lambda: date(2026, 1, 2)):
+            self.assertEqual(self.enviar(clave).status_code, 200)
+
+    def test_parte_muy_largo(self):
+        with patch.object(s, "PREGUNTAS_POR_PARTE", 1):
+            clave = self.nuevo()["id"]
+            self.assertEqual(self.enviar(clave).status_code, 200)
+            self.assertEqual(self.enviar(clave).status_code, 409)
+            self.assertEqual(self.enviar(self.nuevo()["id"]).status_code, 200)
+
+    def test_partes_por_hora(self):
+        with patch.object(s, "CONVERSACIONES_POR_HORA", 2):
+            self.assertEqual(self.c.post("/api/conversacion").status_code, 200)
+            self.assertEqual(self.c.post("/api/conversacion").status_code, 200)
+            self.assertEqual(self.c.post("/api/conversacion").status_code, 429)
+
+    def test_pausa_al_actualizar(self):
+        self.assertEqual(self.c.post("/api/actualizar").status_code, 200)
+        r = self.c.post("/api/actualizar")
+        self.assertEqual(r.status_code, 429)
+        self.assertIn("5 min", r.json()["detail"])
+        s._ultima_actualizacion -= s.PAUSA_ACTUALIZAR
+        self.assertEqual(self.c.post("/api/actualizar").status_code, 200)
+
+    def test_hosts(self):
+        self.assertEqual(self.c.get("/", headers={"host": "otro.com"}).status_code, 400)
 
     def test_cancelar(self):
         conv = s.Conversacion(s.obtener_archivo())
