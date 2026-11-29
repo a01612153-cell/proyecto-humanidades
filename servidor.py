@@ -69,10 +69,14 @@ async def cabeceras_seguras(peticion, siguiente):
 # Límites de uso
 # ------------------------------------------------------------
 def ip_de(peticion):
-    """IP del visitante. En Render la conexión llega desde su proxy, que agrega
-    la IP real al final de X-Forwarded-For; en local esa cabecera se ignora
-    porque cualquiera podría inventarla."""
+    """IP del visitante. En Render las visitas pasan por Cloudflare, que pone la
+    IP real en CF-Connecting-IP y borra la que mande el visitante. Si no está,
+    se usa el último valor de X-Forwarded-For, que agrega el proxy. En local
+    esas cabeceras se ignoran porque cualquiera podría inventarlas."""
     if EN_RENDER or os.getenv("DETRAS_DE_PROXY") == "1":
+        cloudflare = peticion.headers.get("cf-connecting-ip", "").strip()
+        if cloudflare:
+            return cloudflare
         reenviada = peticion.headers.get("x-forwarded-for", "")
         if reenviada.strip():
             return reenviada.split(",")[-1].strip()

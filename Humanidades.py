@@ -14,6 +14,14 @@ import unicodedata
 
 import gspread
 import httpx
+
+# Errores de red (tiempo de espera agotado, conexión cortada). Las versiones nuevas
+# de google-genai usan httpx2 en lugar de httpx, así que se reconocen ambos.
+try:
+    import httpx2
+    ERRORES_DE_RED = (httpx.TransportError, httpx2.TransportError)
+except ImportError:
+    ERRORES_DE_RED = (httpx.TransportError,)
 from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
@@ -441,7 +449,7 @@ def responder(cliente, prompt, historial, mensaje, avisar=print):
                     if pedazo.text:
                         partes.append(pedazo.text)
                         yield pedazo.text
-            except (errors.APIError, httpx.TransportError) as e:
+            except (errors.APIError, *ERRORES_DE_RED) as e:
                 # TransportError = se acabó el tiempo de espera o se cortó la conexión
                 codigo = getattr(e, "code", "sin respuesta")
                 if isinstance(e, errors.APIError) and codigo not in ERRORES_TEMPORALES:

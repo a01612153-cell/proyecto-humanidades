@@ -174,6 +174,34 @@ class Pruebas(unittest.TestCase):
             self.assertEqual(r.status_code, 429)
             self.assertIn("cerró por hoy", r.json()["detail"])
 
+    def test_ip_de_cloudflare(self):
+        with patch.object(s, "LIMITE_POR_PERSONA", 1), patch.object(s, "EN_RENDER", True):
+            clave = self.nuevo()["id"]
+            def enviar(cabeceras):
+                with patch.object(s.h, "responder", lambda *a, avisar: iter(["ok"])):
+                    return self.c.post("/api/mensaje", headers=cabeceras,
+                                       json={"conversacion": clave, "texto": "hola"}).status_code
+            real = {"CF-Connecting-IP": "5.5.5.5"}
+            self.assertEqual(enviar({**real, "X-Forwarded-For": "1.1.1.1"}), 200)
+            # Cambiar X-Forwarded-For no sirve si Cloudflare da la misma IP
+            self.assertEqual(enviar({**real, "X-Forwarded-For": "2.2.2.2"}), 429)
+
+    def test_error_de_red_httpx2_pasa_al_siguiente(self):
+        try:
+            import httpx2
+        except ImportError:
+            self.skipTest("httpx2 no instalado")
+        usados = []
+
+        class Modelos:
+            def generate_content_stream(self, model, **_):
+                usados.append(model)
+                if len(usados) == 1:
+                    raise httpx2.ReadTimeout("lento")
+                return iter([SimpleNamespace(text="hola")])
+        cliente = SimpleNamespace(models=Modelos())
+        self.assertEqual(list(s.h.responder(cliente, "p", [], "x", avisar=lambda m: None)), ["hola"])
+
     def test_cabecera_ignorada_en_local(self):
         with patch.object(s, "LIMITE_POR_PERSONA", 1):
             clave = self.nuevo()["id"]
