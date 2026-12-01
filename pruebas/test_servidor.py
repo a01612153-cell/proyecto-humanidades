@@ -30,6 +30,7 @@ class Pruebas(unittest.TestCase):
                 {"archivo": "Ana Díaz - retrato 1.png", "persona": "Ana Diaz", "tipo": "retrato"},
                 {"archivo": "Mapa.png", "persona": "Ana Díaz", "tipo": "mapa"},
                 {"archivo": "No existe.png", "persona": "Luis"}],
+            "cargar_voz": lambda _: [],
             "crear_cliente_gemini": lambda _: None,
             "descargar_de_drive": lambda _: b"\xff\xd8\xff123",
         }
@@ -118,6 +119,50 @@ class Pruebas(unittest.TestCase):
             r = self.c.post("/api/actualizar")
         self.assertEqual((r.status_code, r.json()["detail"]), (503, "Faltan variables"))
         self.assertEqual(self.c.get("/api/parte").status_code, 200)
+
+    def activar_voz_oficial(self):
+        bala = {"nombre": "La bala", "epoca": "x", "datos_clave": "REGISTRO REAL", "version_oficial": "DEFENSA PROPIA"}
+        for nombre, f in (("cargar_personajes", lambda _: [bala]),
+                          ("cargar_voz", lambda _: [{"pregunta": "¿Cómo te sientes?", "respuesta": "Orgulloso."}])):
+            p = patch.object(s.h, nombre, f)
+            p.start()
+            self.addCleanup(p.stop)
+        s._archivo = None
+
+    def test_prompt_voz_oficial(self):
+        self.activar_voz_oficial()
+        prompt = s.obtener_archivo().prompt
+        self.assertIn("P: ¿Cómo te sientes?\nR: Orgulloso.", prompt)
+        self.assertIn("DEFENSA PROPIA", prompt)
+        self.assertIn("## Registro documentado (no es tu voz)\nREGISTRO REAL", prompt)
+        self.assertIn("[[ARCHIVO:", prompt)
+        self.assertIn("No la acuses", prompt)
+        self.assertNotIn("Datos clave: REGISTRO REAL", prompt)
+
+    def test_nota_del_archivo(self):
+        self.activar_voz_oficial()
+        def falso(*a, avisar):
+            yield from ["Reporto, civil. [", "[ANEXO: ana diaz]]\n[[ARCH", "IVO: Según el registro,\nfue el Batallón Olimpia.]]"]
+        _, ev = self.preguntar(falso)
+        tipos = [e["tipo"] for e in ev]
+        self.assertEqual(tipos[-3:], ["archivo", "anexos", "fin"])
+        self.assertEqual(ev[-3]["texto"], "Según el registro, fue el Batallón Olimpia.")
+        self.assertEqual(ev[-1]["texto"], "Reporto, civil.")
+        self.assertNotIn("ARCHIVO", "".join(e.get("texto", "") for e in ev if e["tipo"] == "texto"))
+
+    def test_nota_fija_si_falta(self):
+        self.activar_voz_oficial()
+        def falso(*a, avisar):
+            yield "Reporto, civil."
+        _, ev = self.preguntar(falso)
+        self.assertEqual(next(e for e in ev if e["tipo"] == "archivo")["texto"], s.NOTA_FIJA)
+
+    def test_sin_version_oficial_no_hay_nota(self):
+        def falso(*a, avisar):
+            yield "hola"
+        _, ev = self.preguntar(falso)
+        self.assertNotIn("archivo", [e["tipo"] for e in ev])
+        self.assertIn("con respeto", s.obtener_archivo().prompt)
 
     def test_prompt(self):
         prompt = s.obtener_archivo().prompt

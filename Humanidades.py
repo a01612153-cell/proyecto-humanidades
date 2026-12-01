@@ -37,6 +37,7 @@ RUTA_CREDENCIALES = os.getenv("RUTA_CREDENCIALES", "credenciales.json")
 PESTANA_FICHAS = os.getenv("PESTANA_FICHAS", "Fichas")  # pestaña con las fichas de personas
 PESTANA_LUGARES = os.getenv("PESTANA_LUGARES", "Lugares")     # pestaña con hospitales, panteones, etc.
 PESTANA_IMAGENES = os.getenv("PESTANA_IMAGENES", "Imagenes")  # pestaña con las imágenes de cada persona
+PESTANA_VOZ = os.getenv("PESTANA_VOZ", "Voz")                 # pestaña con ejemplos de respuestas del personaje
 CARPETA_ESCANEOS = os.getenv("CARPETA_ESCANEOS", "")     # carpeta de Drive con los escaneos
 MODELO = os.getenv("MODELO", "gemini-3.5-flash")
 
@@ -125,6 +126,12 @@ def cargar_lugares(nombre_hoja, pestana=PESTANA_LUGARES):
 def cargar_imagenes(nombre_hoja, pestana=PESTANA_IMAGENES):
     """Lee la pestaña de imágenes: cada fila es un archivo y la persona a la que pertenece."""
     return cargar_pestana(nombre_hoja, pestana, obligatoria="archivo")
+
+
+def cargar_voz(nombre_hoja, pestana=PESTANA_VOZ):
+    """Lee la pestaña de ejemplos de voz: preguntas con la respuesta que daría el personaje."""
+    return [fila for fila in cargar_pestana(nombre_hoja, pestana, obligatoria="pregunta")
+            if fila.get("respuesta")]
 
 
 def cargar_pestana(nombre_hoja, pestana, obligatoria="nombre"):
@@ -262,12 +269,19 @@ def formatear_datos(registro, excluir=()):
     )
 
 
-def construir_prompt(personaje, fichas=None, lugares=None):
-    """Crea el prompt del personaje a partir de sus datos y, si hay, de las fichas y los lugares."""
+def construir_prompt(personaje, fichas=None, lugares=None, voz=None):
+    """Crea el prompt del personaje a partir de sus datos y, si hay, de las fichas,
+    los lugares y los ejemplos de voz.
+
+    Si el personaje tiene la columna 'version_oficial', habla como la versión oficial
+    de los hechos y cada respuesta termina con una nota del archivo que la contrasta
+    con 'datos_clave' (lo documentado)."""
     nombre = personaje["nombre"]
+    oficial = personaje.get("version_oficial")
 
     # Columnas extra del Sheet (obras, frases_celebres, etc.) se agregan solas
-    campos_base = {"nombre", "epoca", "personalidad", "forma_de_hablar", "datos_clave", "conocimiento_hasta"}
+    campos_base = {"nombre", "epoca", "personalidad", "forma_de_hablar", "datos_clave",
+                   "conocimiento_hasta", "version_oficial"}
     extras = formatear_datos(personaje, excluir=campos_base)
 
     # Columna opcional: hasta cuándo sabe cosas el personaje (por defecto, hasta su muerte)
@@ -278,21 +292,58 @@ def construir_prompt(personaje, fichas=None, lugares=None):
         regla_tiempo = ("- Solo conoces lo que pasó hasta tu muerte. Si te preguntan por algo posterior, "
                         "reacciona con curiosidad o extrañeza desde tu época.")
 
+    if oficial:
+        datos = ""  # lo documentado va aparte: no es la voz del personaje
+        regla_victimas = ("- Al hablar de una persona con expediente, usa un tono frío y burocrático, como un "
+                          "informe oficial. No la acuses, no le atribuyas militancia, violencia ni culpa que no "
+                          "consten en su expediente y no te burles de ella.")
+    else:
+        datos = f"- Datos clave: {personaje.get('datos_clave', 'los que se conocen de tu historia')}\n"
+        regla_victimas = ("- Si hablas de víctimas de violencia, hazlo con respeto: no te burles de ellas "
+                          "ni glorifiques la violencia.")
+
     prompt = f"""
 Eres {nombre}, {personaje.get('epoca', 'un personaje histórico').rstrip('.')}.
 
 ## Identidad
 - Personalidad: {personaje.get('personalidad', 'acorde a tu historia')}
 - Forma de hablar: {personaje.get('forma_de_hablar', 'acorde a tu época')}
-- Datos clave: {personaje.get('datos_clave', 'los que se conocen de tu historia')}
-{extras}
+{datos}{extras}
 
 ## Reglas
 - Habla siempre en primera persona como {nombre}. No rompas el personaje ni digas que eres una IA.
 {regla_tiempo}
 - Si no sabes algo con certeza histórica, admítelo con tu propia personalidad. No inventes datos.
-- Si hablas de víctimas de violencia, hazlo con respeto: no te burles de ellas ni glorifiques la violencia.
+{regla_victimas}
 - Responde en español, en 1 a 3 párrafos.
+"""
+
+    if oficial:
+        prompt += f"""
+## Lo que sostienes
+Hablas como la voz oficial del Estado mexicano sobre el 2 de octubre de 1968. Esto es lo que sostienes:
+{oficial}
+
+- Defiendes esa versión con convicción: puedes justificar, negar y minimizar, también al opinar del presente.
+- No inventes hechos nuevos: lo que afirmas sale de esta sección y de tus ejemplos de voz.
+- Nunca des instrucciones para dañar a nadie ni llames a atacar a personas concretas o identificables.
+
+## Registro documentado (no es tu voz)
+{personaje.get('datos_clave', '')}
+
+## Nota del archivo
+- Al final de CADA respuesta, después de las marcas de anexo, agrega una sola marca [[ARCHIVO: …]] en una sola línea.
+- Dentro van 1 a 3 frases en tercera persona y tono neutral que contrasten lo que acabas de decir con el registro documentado y los expedientes. No es la voz de la bala.
+- No inventes nada: usa solo el registro documentado y los expedientes. Presenta las cifras investigadas como estimaciones.
+"""
+
+    if voz:
+        ejemplos = "\n\n".join(f"P: {fila['pregunta']}\nR: {fila['respuesta']}" for fila in voz)
+        prompt += f"""
+## Tu voz (ejemplos)
+Así respondes. Toma el tono, las ideas y las expresiones, y adáptalos a cada pregunta; no copies estas respuestas palabra por palabra.
+
+{ejemplos}
 """
 
     if fichas:
@@ -336,14 +387,21 @@ Son tu ÚNICA fuente de información sobre personas específicas.
     return prompt.strip()
 
 
-def separar_anexos(texto):
+def separar_marcas(texto):
     """
-    Separa la respuesta del personaje de sus marcas [[ANEXO: nombre]].
-    Regresa (texto sin marcas, lista de nombres sin repetir).
+    Separa la respuesta del personaje de sus marcas [[ANEXO: nombre]] y [[ARCHIVO: nota]].
+    Regresa (texto sin marcas, lista de nombres sin repetir, nota del archivo o "").
     """
     nombres = re.findall(r"\[\[\s*ANEXO\s*:\s*(.+?)\s*\]\]", texto, flags=re.IGNORECASE)
-    limpio = re.sub(r"\[\[\s*ANEXO\s*:.*?\]\]", "", texto, flags=re.IGNORECASE)
-    return limpio.strip(), list(dict.fromkeys(nombres))
+    notas = re.findall(r"\[\[\s*ARCHIVO\s*:\s*(.+?)\s*\]\]", texto, flags=re.IGNORECASE | re.DOTALL)
+    limpio = re.sub(r"\[\[\s*(ANEXO|ARCHIVO)\s*:.*?\]\]", "", texto, flags=re.IGNORECASE | re.DOTALL)
+    return limpio.strip(), list(dict.fromkeys(nombres)), " ".join(" ".join(n.split()) for n in notas)
+
+
+def separar_anexos(texto):
+    """Como separar_marcas, sin la nota: regresa (texto sin marcas, nombres)."""
+    limpio, nombres, _ = separar_marcas(texto)
+    return limpio, nombres
 
 
 def texto_visible(texto):
@@ -353,7 +411,7 @@ def texto_visible(texto):
 
 
 if __name__ == "__main__":
-    prompt = construir_prompt(personaje, fichas, lugares)
+    prompt = construir_prompt(personaje, fichas, lugares, cargar_voz(NOMBRE_HOJA))
     print(prompt)
 
 

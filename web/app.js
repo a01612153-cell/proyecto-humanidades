@@ -186,6 +186,13 @@ function agregarMensaje(rol, texto) {
   return { nodo, cuerpo };
 }
 
+function mostrarNota(nodo, texto) {
+  if (!texto) return;
+  const nota = crear("aside", "nota-archivo");
+  nota.append(crear("p", "nota-archivo-titulo", "Lo que dicen los archivos"), crear("p", "", texto));
+  nodo.append(nota);
+}
+
 function mostrarAnexos(nodo, fichas) {
   if (!fichas.length) return;
   const caja = crear("div", "anexos");
@@ -272,6 +279,7 @@ async function preguntar(texto) {
     const lector = respuesta.body.pipeThrough(new TextDecoderStream()).getReader();
     let resto = "";
     let anexos = [];
+    let notaArchivo = "";
     for (;;) {
       const { value, done } = await lector.read();
       if (done) break;
@@ -282,6 +290,7 @@ async function preguntar(texto) {
         if (evento.tipo === "texto") { nota.hidden = true; maquina.agregar(evento.texto); }
         else if (evento.tipo === "reiniciar") maquina.reiniciar();
         else if (evento.tipo === "aviso") { nota.hidden = false; nota.textContent = `Nota del archivo: ${evento.texto}`; }
+        else if (evento.tipo === "archivo") notaArchivo = evento.texto;
         else if (evento.tipo === "anexos") anexos = evento.fichas;
         else if (evento.tipo === "error") { ponerCupo(evento.restantes); throw new Error(evento.texto); }
         else if (evento.tipo === "fin") {
@@ -291,9 +300,10 @@ async function preguntar(texto) {
           ponerCupo(evento.restantes);
           cuerpo.textContent = evento.texto || "Sin declaración.";
           const seguir = cercaDelFinal();
+          mostrarNota(nodo, notaArchivo);
           mostrarAnexos(nodo, anexos);
           if (seguir && anexos.length) nodo.scrollIntoView({ block: "end" });
-          $("estado").textContent = `Declaración: ${evento.texto}`;
+          $("estado").textContent = `Declaración: ${evento.texto}` + (notaArchivo ? ` Lo que dicen los archivos: ${notaArchivo}` : "");
         }
       }
     }
