@@ -164,7 +164,10 @@ class Archivo:
             self.escaneos = {}
         self.cliente = h.crear_cliente_gemini(h.GEMINI_API_KEY)
         self.imagenes = [h.buscar_imagenes(f, imagenes, self.escaneos) for f in self.fichas]
-        self.prompt = h.construir_prompt(self.personaje, self.fichas, self.lugares)
+        self.voz = h.cargar_voz(h.NOMBRE_HOJA)
+        self.prompt = h.construir_prompt(self.personaje, self.fichas, self.lugares, self.voz)
+        # Si la bala habla como la versión oficial, toda respuesta lleva una nota que la contrasta
+        self.con_nota = bool(self.personaje.get("version_oficial"))
         self.numero_por_nombre = {h.normalizar(f["nombre"]): n for n, f in enumerate(self.fichas)}
         self.version = uuid.uuid4().hex[:8]
         self.leido = time.monotonic()
@@ -326,8 +329,15 @@ class Cancelado(Exception):
 
 
 def visible(crudo):
-    """Texto que ya se puede enseñar: sin marcas [[ANEXO: ...]], ni completas ni a medias."""
-    return h.texto_visible(h.separar_anexos(crudo)[0]).rstrip("[").rstrip()
+    """Texto que ya se puede enseñar: sin marcas [[ANEXO: ...]] ni [[ARCHIVO: ...]],
+    ni completas ni a medias."""
+    return h.texto_visible(h.separar_marcas(crudo)[0]).rstrip("[").rstrip()
+
+
+# Se usa si Gemini no escribe la nota: ninguna respuesta de la versión oficial sale sin contraste
+NOTA_FIJA = ("La versión oficial no coincide con el registro documentado: el Ejército y elementos del "
+             "Batallón Olimpia dispararon contra la multitud, el número de muertos nunca se ha "
+             "establecido y en 2018 el Estado mexicano reconoció la masacre como un crimen de Estado.")
 
 
 def generar(conversacion, texto, cola, cancelar, ip=None, restantes=None, dia=None):
@@ -358,7 +368,9 @@ def generar(conversacion, texto, cola, cancelar, ip=None, restantes=None, dia=No
             if len(ahora) > len(enviado):
                 cola.put({"tipo": "texto", "texto": ahora[len(enviado):]})
                 enviado = ahora
-        limpio, nombres = h.separar_anexos(crudo)
+        limpio, nombres, nota = h.separar_marcas(crudo)
+        if archivo.con_nota:
+            cola.put({"tipo": "archivo", "texto": nota or NOTA_FIJA})
         numeros = [archivo.numero_por_nombre.get(h.normalizar(nombre)) for nombre in nombres]
         anexos = [archivo.ficha_publica(n) for n in dict.fromkeys(numeros) if n is not None]
         cola.put({"tipo": "anexos", "fichas": anexos})
